@@ -891,6 +891,10 @@ local function main()
 	local scrollV,scrollH,clipboard
 	local renameBox,renamingNode,searchFunc
 	local sortingEnabled,autoUpdateSearch,sourceSearchMode
+	local textSearchMode -- TXT mode: search the .Text of GUI objects
+	local typeFilter -- nil (all), "LocalScript", "ModuleScript" or "Script"
+	local textMatches = setmetatable({},{__mode = "k"}) -- [node] = preview of the matching text
+	local ownGuis = setmetatable({},{__mode = "k"}) -- Dex's own ScreenGuis, skipped by text search
 	local table,math = table,math
 	local nilMap,nilCons = {},{}
 	local connectSignal = game.DescendantAdded.Connect
@@ -1219,6 +1223,14 @@ local function main()
 		end
 	end
 
+	Explorer.EntryLabel = function(node)
+		local name = tostring(node.Obj)
+		if textSearchMode and expanded == Explorer.SearchExpanded and textMatches[node] then
+			return name .. '   -   "' .. textMatches[node] .. '"'
+		end
+		return name
+	end
+
 	Explorer.Update = function()
 		table.clear(tree)
 		local maxNameWidth,maxDepth,count = 0,1,1
@@ -1230,6 +1242,8 @@ local function main()
 		local sortFunc = Explorer.NodeSorter
 		local isSearching = (expanded == Explorer.SearchExpanded)
 		local textServ = service.TextService
+		local showText = isSearching and textSearchMode
+		if showText then useNameWidth = true end
 
 		local function recur(root,depth)
 			if depth > maxDepth then maxDepth = depth end
@@ -1244,15 +1258,16 @@ local function main()
 				if (isSearching and not searchResults[n]) or n.Del then continue end
 
 				if useNameWidth then
-					local nameWidth = n.NameWidth
+					local preview = showText and textMatches[n]
+					local nameWidth = not preview and n.NameWidth
 					if not nameWidth then
-						local objName = tostring(n.Obj)
+						local objName = Explorer.EntryLabel(n)
 						nameWidth = nameCache[objName]
 						if not nameWidth then
 							nameWidth = getTextSize(textServ,objName,14,font,size).X
 							nameCache[objName] = nameWidth
 						end
-						n.NameWidth = nameWidth
+						if not preview then n.NameWidth = nameWidth end
 					end
 					if nameWidth > maxNameWidth then
 						maxNameWidth = nameWidth
@@ -1517,11 +1532,11 @@ local function main()
 				entry.Visible = true
 				entry.Position = UDim2.new(0,-scrollH.Index,0,entry.Position.Y.Offset)
 				entry.Size = UDim2.new(0,Explorer.ViewWidth,0,20)
-				entry.Indent.EntryName.Text = tostring(node.Obj)
+				entry.Indent.EntryName.Text = Explorer.EntryLabel(node)
 				entry.Indent.Position = UDim2.new(0,depth,0,0)
 				entry.Indent.Size = UDim2.new(1,-depth,1,0)
 
-				entry.Indent.EntryName.TextTruncate = (Settings.Explorer.UseNameWidth and Enum.TextTruncate.None or Enum.TextTruncate.AtEnd)
+				entry.Indent.EntryName.TextTruncate = ((Settings.Explorer.UseNameWidth or (textSearchMode and expanded == Explorer.SearchExpanded)) and Enum.TextTruncate.None or Enum.TextTruncate.AtEnd)
 
 				Explorer.MiscIcons:DisplayExplorerIcons(entry.Indent.Icon, obj.ClassName)
 
@@ -2916,6 +2931,11 @@ local function main()
 		for header,_ in next,headers do finalHeaders = finalHeaders..header.."\n" end
 		for oDef,_ in next,objectDefs do finalObjectDefs = finalObjectDefs..oDef.."\n" end
 
+		if typeFilter then
+			local classCheck = "obj.ClassName=='" .. typeFilter .. "'"
+			finalPredicate = finalPredicate == "" and classCheck or (classCheck .. " and (" .. finalPredicate .. ")")
+		end
+
 		local template = [==[
 local searchResults = searchResults
 local nodes = nodes
@@ -3153,7 +3173,7 @@ return search]==]
 				if not skip then
 					local obj = node.Obj
 					local ok, viable = pcall(function()
-						return obj:IsA("LuaSourceContainer") and env.isViableDecompileScript(obj)
+						return obj:IsA("LuaSourceContainer") and (not typeFilter or obj.ClassName == typeFilter) and env.isViableDecompileScript(obj)
 					end)
 					if ok and viable then scripts[#scripts + 1] = node end
 					if #node > 0 then collect(node, false) end
@@ -3599,17 +3619,54 @@ return search]==]
 		end
 	end
 
+	-- ===== Text search (TXT mode) =====
+	local function isOwnGui(obj)
+		local layer = obj:FindFirstAncestorWhichIsA("LayerCollector")
+		while layer do
+			if ownGuis[layer] then return true end
+			layer = layer:FindFirstAncestorWhichIsA("LayerCollector")
+		end
+		return false
+	end
+
+	-- One-line piece of `text` around the match that starts at byte `s`
+	local function makePreview(text, s, matchLen)
+		local from = math.max(s - 25, 1)
+		local to = math.min(s + matchLen + 45, #text)
+		-- don't cut a UTF-8 character in half
+		while from > 1 and (string.byte(text, from) or 0) >= 128 and (string.byte(text, from) or 0) < 192 do from = from - 1 end
+		while to < #text and (string.byte(text, to + 1) or 0) >= 128 and (string.byte(text, to + 1) or 0) < 192 do to = to + 1 end
+		local piece = string.gsub(string.sub(text, from, to), "[\r\n\t]+", " ")
+		return (from > 1 and "..." or "") .. piece .. (to < #text and "..." or "")
+	end
+
+	local function matchText(obj, lowerQuery)
+		if not (obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox")) then return nil end
+		if obj == Explorer.GuiElems.SearchBar or isOwnGui(obj) then return nil end
+		local text = obj.Text
+		local s = string.find(string.lower(text), lowerQuery, 1, true)
+		if not s and obj.RichText then -- match what is shown on screen, without the <tags>
+			text = obj.ContentText
+			s = string.find(string.lower(text), lowerQuery, 1, true)
+		end
+		if s then return makePreview(text, s, #lowerQuery) end
+		return nil
+	end
+
 	Explorer.DoSearch = function(query)
 		SS.Token = SS.Token + 1 -- cancels any scan still running
 		SS.Pending = 0
-		SS.LastQuery = query
+		SS.LastQuery = textSearchMode and "" or query
 		SS.SetBusy(false)
 		table.clear(Explorer.SearchExpanded)
 		table.clear(searchResults)
-		expanded = (#query == 0 and Explorer.Expanded or Explorer.SearchExpanded)
+		table.clear(textMatches)
+		-- a script type filter on its own (empty box) lists every script of that type
+		local active = #query > 0 or (typeFilter ~= nil and not textSearchMode)
+		expanded = (active and Explorer.SearchExpanded or Explorer.Expanded)
 		searchFunc = nil
 
-		if #query > 0 then	
+		if active then
 			local expandTable = Explorer.SearchExpanded
 			local specFilters
 
@@ -3636,7 +3693,7 @@ return search]==]
 					local node = root[i]
 					local obj = node.Obj
 
-					if find(lower(tostring(obj)),lowerQuery,1,true) then
+					if (not typeFilter or obj.ClassName == typeFilter) and find(lower(tostring(obj)),lowerQuery,1,true) then
 						expandTable[node] = 0
 						searchResults[node] = true
 						if not expandedpar then
@@ -3654,7 +3711,21 @@ return search]==]
 				end
 			end
 
-			if sourceSearchMode then
+			local function textSearch(root)
+				for i = 1,#root do
+					local node = root[i]
+					local ok, preview = pcall(matchText, node.Obj, lowerQuery)
+					if ok and preview then
+						textMatches[node] = preview
+						markSearchResult(node)
+					end
+					if #node > 0 then textSearch(node) end
+				end
+			end
+
+			if textSearchMode then
+				searchFunc = textSearch
+			elseif sourceSearchMode and #query > 0 then
 				searchFunc = SS.MakeSearchFunc(query, markSearchResult)
 			elseif Main.Elevated then
 				local start = tick()
@@ -3698,6 +3769,9 @@ return search]==]
 		SS.Pending = 0
 		SS.LastQuery = ""
 		SS.SetBusy(false)
+		typeFilter = nil
+		table.clear(textMatches)
+		if Explorer.UpdateSearchButtons then Explorer.UpdateSearchButtons() end
 	end
 
 	Explorer.InitSearch = function()
@@ -3731,24 +3805,61 @@ return search]==]
 		optButton.Visible = false
 		optButton.Parent = searchFrame
 
+		local typeButton = Instance.new("TextButton")
+		typeButton.Name = "ScriptType"
+		typeButton.BackgroundTransparency = 1
+		typeButton.BorderSizePixel = 0
+		typeButton.Size = UDim2.new(0,42,0,16)
+		typeButton.Font = Enum.Font.SourceSans
+		typeButton.TextSize = 11
+		typeButton.Parent = searchFrame
+
+		local typeOrder = {"LocalScript", "ModuleScript", "Script"} -- after the last one it goes back to All
+		local typeLabels = {LocalScript = "Local", ModuleScript = "Module", Script = "Script"}
+
+		local function modeName()
+			return textSearchMode and "TXT" or sourceSearchMode and "SRC" or "OBJ"
+		end
+
 		SS.SetBusy = function(busy)
-			modeButton.Text = busy and "..." or (sourceSearchMode and "SRC" or "OBJ")
+			modeButton.Text = busy and "..." or modeName()
 		end
 
 		optButton.MouseButton1Click:Connect(function() SS.TogglePanel(optButton) end)
 
-		local function updateSearchMode()
-			modeButton.Text = sourceSearchMode and "SRC" or "OBJ"
+		local function updateSearchButtons()
+			modeButton.Text = modeName()
 			optButton.Visible = sourceSearchMode and true or false
 			if not sourceSearchMode and SS.Panel then SS.Panel.Gui.Enabled = false end
-			searchBox.Size = UDim2.new(1, sourceSearchMode and -80 or -62, 0, 18)
-			searchBox.PlaceholderText = sourceSearchMode and "Search script source" or "Search workspace"
-			if #searchBox.Text > 0 then Explorer.DoSearch(searchBox.Text) end
-		end
 
-		modeButton.MouseButton1Click:Connect(function()
-			sourceSearchMode = not sourceSearchMode
-			updateSearchMode()
+			typeButton.Visible = not textSearchMode
+			typeButton.Position = UDim2.new(1, sourceSearchMode and -105 or -87, 0, 1)
+			typeButton.Text = typeFilter and typeLabels[typeFilter] or "All"
+			typeButton.TextColor3 = typeFilter and Color3.fromRGB(90,170,255) or Color3.fromRGB(170,170,170)
+
+			local width = textSearchMode and -62 or sourceSearchMode and -111 or -93
+			searchBox.Size = UDim2.new(1, width, 0, 18)
+			searchBox.PlaceholderText = textSearchMode and "Search GUI text" or sourceSearchMode and "Search script source" or "Search workspace"
+		end
+		Explorer.UpdateSearchButtons = updateSearchButtons
+
+		modeButton.MouseButton1Click:Connect(function() -- OBJ -> TXT -> SRC -> OBJ
+			if textSearchMode then
+				textSearchMode, sourceSearchMode = false, true
+			elseif sourceSearchMode then
+				sourceSearchMode = false
+			else
+				textSearchMode = true
+			end
+			updateSearchButtons()
+			Explorer.DoSearch(searchBox.Text)
+		end)
+
+		typeButton.MouseButton1Click:Connect(function()
+			local index = typeFilter and table.find(typeOrder, typeFilter) or 0
+			typeFilter = typeOrder[index + 1]
+			updateSearchButtons()
+			Explorer.DoSearch(searchBox.Text)
 		end)
 
 		Lib.ViewportTextBox.convert(searchBox)
@@ -3756,7 +3867,7 @@ return search]==]
 		searchBox.FocusLost:Connect(function()
 			Explorer.DoSearch(searchBox.Text)
 		end)
-		updateSearchMode()
+		updateSearchButtons()
 	end
 
 	Explorer.InitEntryTemplate = function()
@@ -3990,6 +4101,12 @@ return search]==]
 	end
 
 	Explorer.Init = function()
+		local showGui = Lib.ShowGui
+		Lib.ShowGui = function(gui,...)
+			if typeof(gui) == "Instance" then ownGuis[gui] = true end
+			return showGui(gui,...)
+		end
+
 		Explorer.LegacyClassIcons = Lib.IconMap.newLinear("rbxasset://textures/ClassImages.PNG", 16,16)
 		
 		if Settings.ClassIcon ~= nil and Settings.ClassIcon ~= "Old" then
